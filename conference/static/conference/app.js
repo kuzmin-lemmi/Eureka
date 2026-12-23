@@ -1,6 +1,7 @@
 // Улучшения анкеты. Без JS форма тоже работает: всё проверяет сервер.
 document.addEventListener("DOMContentLoaded", () => {
-  const DRAFT_KEY = "eureka-submission-draft-v1";
+  const DRAFT_KEY = "eureka-submission-draft-v2";
+  const LEGACY_DRAFT_KEY = "eureka-submission-draft-v1";
 
   const storage = {
     get(key) {
@@ -13,6 +14,9 @@ document.addEventListener("DOMContentLoaded", () => {
       try { localStorage.removeItem(key); } catch { /* приватный режим */ }
     },
   };
+
+  // В старых черновиках мог сохраниться СНИЛС — удаляем их без переноса.
+  storage.remove(LEGACY_DRAFT_KEY);
 
   // Страница «Спасибо»: анкета отправлена, черновик больше не нужен.
   if (document.querySelector("[data-clear-draft]")) storage.remove(DRAFT_KEY);
