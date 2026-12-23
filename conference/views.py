@@ -3,6 +3,7 @@ from pathlib import Path
 
 from django.contrib import messages
 from django.contrib.admin.views.decorators import staff_member_required
+from django.contrib.auth.decorators import permission_required
 from django.core.paginator import Paginator
 from django.core.cache import cache
 from django.db import IntegrityError
@@ -139,6 +140,7 @@ def blank(request, kind):
 
 
 @staff_member_required
+@permission_required("conference.view_submission", raise_exception=True)
 def download_submission(request, pk, kind="work"):
     if kind not in SUBMISSION_FILES:
         raise Http404

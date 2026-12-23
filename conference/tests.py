@@ -285,13 +285,14 @@ class SubmissionTests(TestCase):
         self.assertRedirects(response, reverse("conference:thanks"))
         self.assertFalse(Submission.objects.exists())
 
-    def test_file_download_requires_staff(self):
+    def test_file_download_requires_staff_and_view_permission(self):
         self.post()
         url = reverse("conference:download_submission", args=[Submission.objects.get().pk])
 
         self.assertEqual(self.client.get(url).status_code, 302)
 
         staff = User.objects.create_user("org", password="pass", is_staff=True)
+        staff.groups.add(Group.objects.get(name=ORGANIZERS_GROUP))
         self.client.force_login(staff)
         response = self.client.get(url)
         self.assertEqual(response.status_code, 200)
@@ -306,6 +307,29 @@ class SubmissionTests(TestCase):
 
         self.client.logout()
         self.assertEqual(self.client.get(consent_url).status_code, 302)
+
+    def test_submission_files_require_view_permission(self):
+        self.post()
+        pk = Submission.objects.get().pk
+        urls = [reverse("conference:download_submission", args=[pk])] + [
+            reverse("conference:download_submission_file", args=[pk, kind])
+            for kind in ("work", "application", "consent")
+        ]
+        permission = Permission.objects.get(content_type__app_label="conference", codename="view_submission")
+        staff = User.objects.create_user("staff_without_permission", is_staff=True)
+        participant = User.objects.create_user("participant_with_permission")
+        participant.user_permissions.add(permission)
+        organizer = User.objects.create_user("organizer", is_staff=True)
+        organizer.groups.add(Group.objects.get(name=ORGANIZERS_GROUP))
+        superuser = User.objects.create_superuser("admin", password="test")
+
+        for user, status in ((staff, 403), (participant, 302), (organizer, 200), (superuser, 200)):
+            self.client.force_login(user)
+            for url in urls:
+                with self.subTest(user=user.username, url=url):
+                    response = self.client.get(url)
+                    self.assertEqual(response.status_code, status)
+                    response.close()
 
     def test_blank_is_public(self):
         self.assertEqual(self.client.get(reverse("conference:blank", args=["consent"])).status_code, 404)
