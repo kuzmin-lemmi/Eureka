@@ -1,0 +1,25 @@
+{% extends "conference/base.html" %}
+
+{% block title %}Код для входа — {{ conf.title }}{% endblock %}
+
+{% block content %}
+<section class="page">
+  <div class="container container--narrow">
+    <div class="page-head">
+      <h1>Вход в «Мои заявки»</h1>
+      <p class="lead">Если на почту <strong>{{ email }}</strong> подавали работы, мы отправили туда письмо с шестизначным кодом.</p>
+      <p class="muted">Введите код из письма. Он действует 10 минут. Если письма нет, проверьте папку «Спам».</p>
+    </div>
+
+    <form method="post" class="card lookup" novalidate>
+      {% csrf_token %}
+      {% if form.non_field_errors %}
+        <div class="alert alert--error" role="alert">{% for error in form.non_field_errors %}{{ error }}{% endfor %}</div>
+      {% endif %}
+      {% include "conference/_field.html" with field=form.code %}
+      <button type="submit" class="btn">Войти</button>
+    </form>
+    <p class="help"><a href="{% url 'conference:my' %}">Ввести другую почту или запросить код ещё раз</a></p>
+  </div>
+</section>
+{% endblock %}

@@ -42,23 +42,6 @@ SUPERVISOR2_FIELDS = (
 )
 
 
-def clean_snils(value):
-    """Приводит СНИЛС к виду «123-456-789 01» и проверяет контрольное число (ловит опечатки)."""
-    digits = re.sub(r"\D", "", value or "")
-    if not digits:
-        return ""
-    if len(digits) != 11:
-        raise forms.ValidationError("СНИЛС состоит из 11 цифр, например 123-456-789 01.")
-    number, control = digits[:9], int(digits[9:])
-    # Контрольное число считается только для номеров больше 001-001-998.
-    if int(number) > 1001998:
-        total = sum(int(d) * w for d, w in zip(number, range(9, 0, -1)))
-        expected = total if total < 100 else (0 if total in (100, 101) else (total % 101) % 100)
-        if expected != control:
-            raise forms.ValidationError("Проверьте СНИЛС: в номере опечатка.")
-    return f"{digits[:3]}-{digits[3:6]}-{digits[6:9]} {digits[9:]}"
-
-
 def places(n):
     if n % 10 == 1 and n % 100 != 11:
         return f"{n} место"
@@ -110,11 +93,22 @@ class SectionFull(Exception):
 
 def duplicate_message(section):
     return format_html(
-        "У участника с этим СНИЛС уже есть заявка в направлении «{}». Подать вторую в то же направление нельзя — "
+        "У этого участника (ФИО, класс и почта) уже есть заявка в направлении «{}». Подать вторую в то же направление нельзя — "
         'изменить поданную можно в разделе <a href="{}">«Мои заявки»</a>.',
         section.name,
         reverse("conference:my"),
     )
+
+
+def same_participant_submissions(section, *, email, last_name, first_name, grade, exclude_pk=None):
+    """Другие активные заявки того же участника в том же направлении."""
+    queryset = Submission.objects.filter(
+        section=section, email__iexact=email.strip(), last_name__iexact=last_name.strip(),
+        first_name__iexact=first_name.strip(), grade=grade,
+    ).exclude(admission=Submission.Admission.NOT_ADMITTED)
+    if exclude_pk:
+        queryset = queryset.exclude(pk=exclude_pk)
+    return queryset
 
 
 # Настройки конференции в кабинете: (заголовок блока, поля). Порядок — как на странице.
@@ -293,21 +287,32 @@ class DocumentForm(forms.ModelForm):
         return document
 
 
-class LookupForm(forms.Form):
-    snils = forms.CharField(label="СНИЛС участника", max_length=20)
+class EmailLoginForm(forms.Form):
     email = forms.EmailField(
         label="Электронная почта участника", help_text="Та, что указана в анкете в блоке «Участник»."
     )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.fields["snils"].widget.attrs.update(
-            {"inputmode": "numeric", "placeholder": "123-456-789 01", "autocomplete": "off", "data-snils": ""}
-        )
         self.fields["email"].widget.attrs.update({"placeholder": "name@example.ru", "autocomplete": "email"})
 
-    def clean_snils(self):
-        return clean_snils(self.cleaned_data["snils"])
+    def clean_email(self):
+        return self.cleaned_data["email"].strip().lower()
+
+
+class LoginCodeForm(forms.Form):
+    code = forms.CharField(
+        label="Код из письма", max_length=20,
+        widget=forms.TextInput(attrs={
+            "inputmode": "numeric", "placeholder": "000000", "autocomplete": "one-time-code", "autofocus": True,
+        }),
+    )
+
+    def clean_code(self):
+        code = re.sub(r"\D", "", self.cleaned_data["code"])
+        if len(code) != 6:
+            raise forms.ValidationError("Введите 6 цифр из письма.")
+        return code
 
 
 class SubmissionChecks:
@@ -320,11 +325,8 @@ class SubmissionChecks:
             raise forms.ValidationError("Укажите телефон полностью, например +7 900 000-00-00.")
         return phone
 
-    def clean_snils(self):
-        return clean_snils(self.cleaned_data["snils"])
-
-    def clean_coauthor_snils(self):
-        return clean_snils(self.cleaned_data["coauthor_snils"])
+    def clean_email(self):
+        return self.cleaned_data["email"].strip().lower()
 
     def clean_supervisor_phone(self):
         return self._check_phone(self.cleaned_data["supervisor_phone"])
@@ -367,12 +369,10 @@ class SubmissionForm(SubmissionChecks, forms.ModelForm):
             "last_name",
             "first_name",
             "grade",
-            "snils",
             "title",
             "coauthor_last_name",
             "coauthor_first_name",
             "coauthor_grade",
-            "coauthor_snils",
             "supervisor_last_name",
             "supervisor_first_name",
             "supervisor_middle_name",
@@ -398,7 +398,6 @@ class SubmissionForm(SubmissionChecks, forms.ModelForm):
             "coauthor_last_name": "Фамилия соавтора",
             "coauthor_first_name": "Имя соавтора",
             "coauthor_grade": "Класс соавтора",
-            "coauthor_snils": "СНИЛС соавтора",
             "supervisor_last_name": "Фамилия",
             "supervisor_first_name": "Имя",
             "supervisor_middle_name": "Отчество",
@@ -411,8 +410,6 @@ class SubmissionForm(SubmissionChecks, forms.ModelForm):
             "supervisor2_phone": "Контактный телефон",
         }
         help_texts = {
-            "snils": "Формат: 123-456-789 01",
-            "coauthor_snils": "Формат: 123-456-789 01",
             "school": "Как в уставе (в соответствии с ЕГРЮЛ), без сокращений",
             "district": "Например: Ленинский район г. Саратова",
         }
@@ -477,11 +474,6 @@ class SubmissionForm(SubmissionChecks, forms.ModelForm):
 
         self.fields["website"].widget.attrs.update({"tabindex": "-1", "autocomplete": "off"})
         self.fields["email"].widget.attrs.update({"placeholder": "name@example.ru", "autocomplete": "off"})
-        self.fields["snils"].required = True
-        for name in ("snils", "coauthor_snils"):
-            self.fields[name].widget.attrs.update(
-                {"inputmode": "numeric", "placeholder": "123-456-789 01", "autocomplete": "off", "data-snils": ""}
-            )
         for name in ("supervisor_phone", "supervisor2_phone"):
             self.fields[name].widget.attrs.update(
                 {"type": "tel", "inputmode": "tel", "placeholder": "+7 (900) 000-00-00", "data-phone": ""}
@@ -528,16 +520,16 @@ class SubmissionForm(SubmissionChecks, forms.ModelForm):
                 self.add_error("section_slot", "Эта секция уже заполнена — выберите другую.")
             else:
                 self.instance.section, self.instance.section_number = section, number
-                snils = cleaned.get("snils")
-                duplicate = (
-                    Submission.objects.filter(snils=snils, section=section)
-                    .exclude(admission=Submission.Admission.NOT_ADMITTED)
-                    .exclude(pk=self.instance.pk)
-                )
-                if snils and duplicate.exists():
+                identity = {
+                    "email": cleaned.get("email"), "last_name": cleaned.get("last_name"),
+                    "first_name": cleaned.get("first_name"), "grade": cleaned.get("grade"),
+                }
+                if (identity["email"] and identity["last_name"] and identity["first_name"]
+                        and identity["grade"] is not None
+                        and same_participant_submissions(section, **identity, exclude_pk=self.instance.pk).exists()):
                     self.add_error("section_slot", duplicate_message(section))
         # Соавтор необязателен, но если он указан — нужны все три поля.
-        coauthor_fields = ("coauthor_last_name", "coauthor_first_name", "coauthor_grade", "coauthor_snils")
+        coauthor_fields = ("coauthor_last_name", "coauthor_first_name", "coauthor_grade")
         if any(cleaned.get(name) for name in coauthor_fields):
             for name in coauthor_fields:
                 if not cleaned.get(name) and name not in self.errors:
@@ -582,15 +574,15 @@ class SubmissionForm(SubmissionChecks, forms.ModelForm):
 
     @property
     def has_coauthor(self):
-        names = ("coauthor_last_name", "coauthor_first_name", "coauthor_grade", "coauthor_snils")
+        names = ("coauthor_last_name", "coauthor_first_name", "coauthor_grade")
         return any(self[name].value() or self[name].errors for name in names)
 
 
 # Кабинет: правка данных заявки сотрудником (без выбора секции — перенос отдельной формой).
 OFFICE_SUBMISSION_FIELDSETS = [
-    ("Участник", ["last_name", "first_name", "grade", "snils", "email", "school", "district"]),
+    ("Участник", ["last_name", "first_name", "grade", "email", "school", "district"]),
     ("Работа", ["title", "file", "application_file", "consent_file"]),
-    ("Соавтор", ["coauthor_last_name", "coauthor_first_name", "coauthor_grade", "coauthor_snils"]),
+    ("Соавтор", ["coauthor_last_name", "coauthor_first_name", "coauthor_grade"]),
     ("Руководитель", ["supervisor_last_name", "supervisor_first_name", "supervisor_middle_name",
                       "supervisor_position", "supervisor_phone"]),
     ("Второй руководитель", ["supervisor2_last_name", "supervisor2_first_name", "supervisor2_middle_name",
@@ -616,7 +608,6 @@ class OfficeSubmissionForm(SubmissionChecks, forms.ModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.fields["snils"].required = True
         # Загруженный файл можно заменить, но не удалить: работа без файла не нужна.
         for name in SUBMISSION_FILE_FIELDS:
             self.fields[name].required = bool(getattr(self.instance, name))
@@ -624,7 +615,7 @@ class OfficeSubmissionForm(SubmissionChecks, forms.ModelForm):
 
     def clean(self):
         cleaned = super().clean()
-        coauthor_fields = ("coauthor_last_name", "coauthor_first_name", "coauthor_grade", "coauthor_snils")
+        coauthor_fields = ("coauthor_last_name", "coauthor_first_name", "coauthor_grade")
         if any(cleaned.get(name) for name in coauthor_fields):
             for name in coauthor_fields:
                 if not cleaned.get(name) and name not in self.errors:
@@ -674,14 +665,13 @@ class MoveSubmissionForm(forms.Form):
             raise forms.ValidationError(
                 f"В секции «{section.group_label(number)}» нет свободных мест. Выберите другую секцию или сначала освободите место."
             )
-        snils = self.submission.snils
         if (
             section_id != self.submission.section_id
-            and snils
-            and Submission.objects.filter(snils=snils, section=section)
-            .exclude(admission=Submission.Admission.NOT_ADMITTED)
-            .exclude(pk=self.submission.pk)
-            .exists()
+            and same_participant_submissions(
+                section, email=self.submission.email, last_name=self.submission.last_name,
+                first_name=self.submission.first_name, grade=self.submission.grade,
+                exclude_pk=self.submission.pk,
+            ).exists()
         ):
             raise forms.ValidationError(f"У этого участника уже есть работа в направлении «{section}».")
         return section, number

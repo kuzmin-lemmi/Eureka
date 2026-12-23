@@ -74,10 +74,7 @@
               {% include "conference/_field.html" with field=form.school %}
               {% include "conference/_field.html" with field=form.district %}
             </div>
-            <div class="grid grid--2">
-              {% include "conference/_field.html" with field=form.email %}
-              {% include "conference/_field.html" with field=form.snils %}
-            </div>
+            {% include "conference/_field.html" with field=form.email %}
           </fieldset>
 
           <fieldset class="card" id="step-work" data-step="work">
@@ -102,9 +99,6 @@
               {% include "conference/_field.html" with field=form.coauthor_last_name %}
               {% include "conference/_field.html" with field=form.coauthor_first_name %}
               {% include "conference/_field.html" with field=form.coauthor_grade %}
-            </div>
-            <div class="grid grid--2">
-              {% include "conference/_field.html" with field=form.coauthor_snils %}
             </div>
           </details>
 
@@ -141,7 +135,7 @@
             {% else %}
               {% include "conference/_field.html" with field=form.consent %}
               <button type="submit" class="btn btn--lg">Отправить работу</button>
-              <p class="help">После отправки вы получите номер заявки. Пока идёт приём, исправить или удалить заявку можно в разделе «Мои заявки» по СНИЛС и почте.</p>
+              <p class="help">После отправки вы получите номер заявки. Пока идёт приём, исправить или удалить заявку можно в разделе «Мои заявки» — войдите по почте из анкеты с помощью кода из письма.</p>
             {% endif %}
           </div>
         </form>

@@ -3,8 +3,7 @@
     manage.py test_submissions            создать (если тестовых ещё нет)
     manage.py test_submissions --delete   удалить все тестовые заявки вместе с файлами
 
-Тестовые заявки помечены почтой на домене @eureka-test.example и СНИЛС из служебного
-диапазона (номера до 001-001-998 не выдаются людям), поэтому не пересекаются с настоящими.
+Тестовые заявки помечены почтой на домене @eureka-test.example, поэтому не пересекаются с настоящими.
 """
 
 import random
@@ -107,12 +106,6 @@ PNG = bytes.fromhex(
 )
 
 
-def test_snils(n):
-    """СНИЛС из служебного диапазона (до 001-001-998): контрольное число не проверяется, людям не выдаётся."""
-    digits = f"{n:09d}"
-    return f"{digits[:3]}-{digits[3:6]}-{digits[6:]} 00"
-
-
 def topics_for(section):
     for key, items in TOPICS.items():
         if key.lower() in section.name.lower():
@@ -203,7 +196,6 @@ class Command(BaseCommand):
             last_name=last,
             first_name=first,
             grade=rng.randint(8, 11),
-            snils=test_snils(serial),
             email=f"pupil{serial}@{TEST_DOMAIN}",
             school=school,
             district=district,
@@ -218,7 +210,6 @@ class Command(BaseCommand):
             c_last, c_first = self._person(rng)
             s.coauthor_last_name, s.coauthor_first_name = c_last, c_first
             s.coauthor_grade = s.grade
-            s.coauthor_snils = test_snils(serial + 500000)
         if rng.random() < 0.12:
             s.supervisor2_last_name = rng.choice(SURNAMES) + "а"
             s.supervisor2_first_name = rng.choice(FEMALE)

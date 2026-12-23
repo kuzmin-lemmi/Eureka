@@ -1,4 +1,4 @@
-"""Кабинет: поиск заявки (по СНИЛС, фамилии, номеру), правка данных и перенос в другую секцию."""
+"""Кабинет: поиск заявки (по фамилии, email или номеру), правка данных и перенос в другую секцию."""
 
 import re
 
@@ -17,14 +17,10 @@ SEARCH_LIMIT = 50
 
 
 def find_submissions(query):
-    """СНИЛС (11 цифр, с дефисами или без) — участник или соавтор; до 6 цифр — номер заявки;
-    иначе — часть фамилии или имени участника или соавтора."""
+    """До 6 цифр — номер заявки; иначе — часть ФИО участника или соавтора либо email."""
     query = query.strip()
     digits = re.sub(r"\D", "", query)
     submissions = Submission.objects.select_related("section")
-    if len(digits) == 11 and not re.search(r"[^\d\s\-]", query):
-        snils = f"{digits[:3]}-{digits[3:6]}-{digits[6:9]} {digits[9:]}"
-        return list(submissions.filter(snils=snils)) + list(submissions.filter(coauthor_snils=snils).exclude(snils=snils))
     if digits and digits == query.lstrip("№ ").strip() and len(digits) <= 6:
         return list(submissions.filter(pk=int(digits)))
     # SQLite не умеет сравнивать кириллицу без учёта регистра — ищем в Python, заявок немного.
@@ -33,6 +29,7 @@ def find_submissions(query):
         s for s in submissions.order_by("last_name", "first_name", "pk")
         if any(needle in value.casefold() for value in (
             s.last_name, s.first_name, f"{s.last_name} {s.first_name}", s.coauthor_last_name, s.coauthor_first_name,
+            s.email,
         ))
     ]
     return found[:SEARCH_LIMIT]
@@ -81,7 +78,7 @@ def submission_edit(request, pk):
             with transaction.atomic():
                 form.save()
         except IntegrityError:
-            form.add_error("snils", "У участника с этим СНИЛС уже есть работа в этом направлении.")
+            form.add_error("email", "У участника с такими ФИО, классом и почтой уже есть работа в этом направлении.")
         else:
             if form.changed_data:
                 fields = ", ".join(str(form.fields[name].label or name).lower() for name in form.changed_data)

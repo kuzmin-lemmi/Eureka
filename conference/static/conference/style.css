@@ -664,9 +664,8 @@ fieldset.card > legend + * { clear: both; }
 .office .container--wide { max-width: 1680px; }
 .people--section { font-size: .92rem; }
 .people--section th, .people--section td { padding: 8px 10px; }
-.people--section td:nth-child(5), .people--section td:nth-child(6), .people--section td:nth-child(7) { min-width: 190px; }
-.people__snils { white-space: nowrap; font-variant-numeric: tabular-nums; }
-.people--section td:nth-child(4) { text-align: center; }
+.people--section td:nth-child(4), .people--section td:nth-child(5), .people--section td:nth-child(6) { min-width: 190px; }
+.people--section td:nth-child(3) { text-align: center; }
 .people__actions-head, .people__actions { width: 210px; }
 .people__actions { display: grid; gap: 6px; align-content: start; }
 .people__row2 { display: flex; align-items: center; gap: 6px; }
