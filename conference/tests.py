@@ -12,9 +12,17 @@ from django.urls import reverse
 from django.utils import timezone
 
 from .apps import ORGANIZERS_GROUP
-from .models import ConferenceSettings, Document, FaqItem, LoginCode, NewsPost, ReviewLink, Section, Submission
+from .models import ConferenceSettings, Document, FaqItem, NewsPost, ReviewLink, Section, Submission
 
 MEDIA_ROOT = tempfile.mkdtemp()
+
+
+def make_snils(number):
+    """Корректный СНИЛС с контрольным числом для 9-значного номера."""
+    digits = f"{number:09d}"
+    total = sum(int(d) * w for d, w in zip(digits, range(9, 0, -1)))
+    control = total if total < 100 else (0 if total in (100, 101) else (total % 101) % 100)
+    return f"{digits[:3]}-{digits[3:6]}-{digits[6:]} {control:02d}"
 
 
 @override_settings(MEDIA_ROOT=MEDIA_ROOT, MAX_UPLOAD_MB=1)
@@ -29,15 +37,16 @@ class SubmissionTests(TestCase):
         self.posts = 0
 
     def post(self, **overrides):
-        # Каждая заявка по умолчанию от нового человека: почта меняется, поэтому проверка дублей не мешает.
+        # Каждая заявка по умолчанию от нового человека: одному СНИЛС нельзя дважды в одно направление.
         self.posts += 1
         data = {
-            "email": f"pupil{self.posts}@example.ru",
+            "email": "pupil@example.ru",
             "district": "Ленинский район",
             "school": "Гимназия № 87",
             "last_name": "Иванова",
             "first_name": "Мария",
             "grade": "9",
+            "snils": make_snils(112233444 + self.posts),
             "title": "Маятник Фуко в домашних условиях",
             "section_slot": f"{self.section.pk}:1",
             "supervisor_last_name": "Петрова",
@@ -154,9 +163,10 @@ class SubmissionTests(TestCase):
     def test_work_with_coauthor_takes_one_place(self):
         self.section.capacity = 2
         self.section.save()
-        self.post(coauthor_last_name="Сидоров", coauthor_first_name="Пётр", coauthor_grade="8")
+        self.post(coauthor_last_name="Сидоров", coauthor_first_name="Пётр", coauthor_grade="8", coauthor_snils="123-456-789 64")
         self.assertEqual(self.section.free_places(), {1: 1})
-        self.post(last_name="Петров", coauthor_last_name="Орлов", coauthor_first_name="Иван", coauthor_grade="8")
+        self.post(last_name="Петров", coauthor_last_name="Орлов", coauthor_first_name="Иван", coauthor_grade="8",
+                  coauthor_snils="123-456-789 64")
         self.assertEqual(Submission.objects.count(), 2)
         self.assertEqual(self.section.free_places(), {1: 0})
 
@@ -178,25 +188,43 @@ class SubmissionTests(TestCase):
     def test_partial_coauthor_rejected(self):
         response = self.post(coauthor_last_name="Сидоров")
         self.assertFalse(Submission.objects.exists())
-        self.assertContains(response, "Заполните, если у работы есть соавтор.", count=2)
+        self.assertContains(response, "Заполните, если у работы есть соавтор.", count=3)
 
     def test_full_coauthor_saved(self):
-        self.post(coauthor_last_name="Сидоров", coauthor_first_name="Пётр", coauthor_grade="8")
+        self.post(coauthor_last_name="Сидоров", coauthor_first_name="Пётр", coauthor_grade="8", coauthor_snils="123-456-789 64")
         self.assertEqual(Submission.objects.get().coauthor, "Сидоров Пётр, 8 класс")
 
     def test_supervisor_middle_name_optional(self):
         self.post(supervisor_middle_name="")
         self.assertEqual(Submission.objects.get().supervisor, "Петрова Анна")
 
-    def test_snils_fields_are_not_on_the_form(self):
-        response = self.client.get(reverse("conference:submit"))
-        self.assertNotIn("snils", response.context["form"].fields)
-        self.assertNotIn("coauthor_snils", response.context["form"].fields)
-        self.assertNotContains(response, "СНИЛС")
+    def test_snils_is_required_and_normalized(self):
+        self.post(snils="11223344595")
+        self.assertEqual(Submission.objects.get().snils, "112-233-445 95")
 
-    def test_email_is_normalized(self):
-        self.post(email="Pupil@Example.RU")
-        self.assertEqual(Submission.objects.get().email, "pupil@example.ru")
+    def test_missing_snils_rejected(self):
+        self.post(snils="")
+        self.assertFalse(Submission.objects.exists())
+
+    def test_snils_typo_rejected(self):
+        response = self.post(snils="112-233-445 96")
+        self.assertFalse(Submission.objects.exists())
+        self.assertContains(response, "опечатка")
+
+    def test_short_snils_rejected(self):
+        self.post(snils="112-233")
+        self.assertFalse(Submission.objects.exists())
+
+    def test_coauthor_requires_snils(self):
+        response = self.post(coauthor_last_name="Сидоров", coauthor_first_name="Пётр", coauthor_grade="8")
+        self.assertFalse(Submission.objects.exists())
+        self.assertContains(response, "Заполните, если у работы есть соавтор.")
+
+    def test_coauthor_snils_saved(self):
+        self.post(
+            coauthor_last_name="Сидоров", coauthor_first_name="Пётр", coauthor_grade="8", coauthor_snils="12345678964"
+        )
+        self.assertEqual(Submission.objects.get().coauthor_snils, "123-456-789 64")
 
     def test_second_supervisor_is_optional(self):
         self.post()
@@ -376,9 +404,8 @@ class SectionCardTests(TestCase):
 
     def make_submission(self, **fields):
         return Submission.objects.create(
-            section=self.section, last_name="Иванов", first_name="Иван", grade=9,
-            email=f"i{Submission.objects.count() + 1}@example.ru",
-            school="Школа", district="Район", title="Работа",
+            section=self.section, last_name="Иванов", first_name="Иван", grade=9, email="i@example.ru",
+            snils=make_snils(500000000 + Submission.objects.count()), school="Школа", district="Район", title="Работа",
             supervisor_last_name="Петрова", supervisor_first_name="Анна", supervisor_position="учитель",
             supervisor_phone="+79001234567", file="x.docx", **fields,
         )
@@ -500,25 +527,23 @@ class SectionCapacityTests(TestCase):
         self.assertEqual(sum(section.free_places().values()), 12)
 
 
-@override_settings(MEDIA_ROOT=MEDIA_ROOT, MAX_UPLOAD_MB=1, MAIL_CONFIGURED=True)
+@override_settings(MEDIA_ROOT=MEDIA_ROOT, MAX_UPLOAD_MB=1)
 class ParticipantAccessTests(TestCase):
-    EMAIL = "Pupil@Example.ru"
+    SNILS = "112-233-445 95"
 
     def setUp(self):
-        from django.core.cache import cache
-
-        cache.clear()
         self.section = Section.objects.create(name="Экология", groups=2, capacity=3)
         self.other = Section.objects.create(name="Краеведение")
 
     def data(self, **overrides):
         return {
-            "email": self.EMAIL,
+            "email": "Pupil@Example.ru",
             "district": "Ленинский район",
             "school": "Гимназия № 87",
             "last_name": "Иванова",
             "first_name": "Мария",
             "grade": "9",
+            "snils": self.SNILS,
             "title": "Маятник Фуко",
             "section_slot": f"{self.section.pk}:1",
             "supervisor_last_name": "Петрова",
@@ -535,26 +560,8 @@ class ParticipantAccessTests(TestCase):
     def submit(self, **overrides):
         return self.client.post(reverse("conference:submit"), self.data(**overrides))
 
-    def request_code(self, email=None):
-        from django.core import mail
-
-        mail.outbox.clear()
-        response = self.client.post(reverse("conference:my"), {"email": email or self.EMAIL})
-        self.assertRedirects(response, reverse("conference:my_code"))
-        return response
-
-    def code_from_mail(self):
-        import re
-
-        from django.core import mail
-
-        match = re.search(r"\b(\d{6})\b", mail.outbox[-1].body)
-        self.assertIsNotNone(match)
-        return match.group(1)
-
-    def login(self, email=None, code=None):
-        self.request_code(email)
-        return self.client.post(reverse("conference:my_code"), {"code": code or self.code_from_mail()})
+    def login(self, snils=SNILS, email="pupil@example.ru"):
+        return self.client.post(reverse("conference:my"), {"snils": snils, "email": email})
 
     def test_second_submission_to_same_direction_rejected(self):
         self.submit()
@@ -569,15 +576,14 @@ class ParticipantAccessTests(TestCase):
 
     def test_deleted_submission_allows_new_one(self):
         self.submit()
-        self.login()
         self.client.post(reverse("conference:my_delete", args=[Submission.objects.get().pk]))
         self.submit()
         self.assertEqual(Submission.objects.count(), 1)
 
     def test_coauthor_is_not_restricted(self):
-        self.submit(coauthor_last_name="Сидорова", coauthor_first_name="Анна", coauthor_grade="9")
-        self.submit(email="other@example.ru", last_name="Петров", first_name="Пётр",
-                    coauthor_last_name="Сидорова", coauthor_first_name="Анна", coauthor_grade="9")
+        self.submit()
+        self.submit(snils=make_snils(200000001), coauthor_last_name="Иванова", coauthor_first_name="Мария",
+                    coauthor_grade="9", coauthor_snils=self.SNILS)
         self.assertEqual(Submission.objects.count(), 2)
 
     def test_database_blocks_duplicate(self):
@@ -589,82 +595,39 @@ class ParticipantAccessTests(TestCase):
         with self.assertRaises(IntegrityError), transaction.atomic():
             first.save()
 
-    def test_after_submit_participant_must_confirm_email(self):
+    def test_after_submit_participant_sees_my_page(self):
         self.submit()
-        page = self.client.get(reverse("conference:my"))
-        self.assertContains(page, "Получить код")
-        self.assertNotContains(page, "Маятник Фуко")
-        self.assertNotContains(page, "СНИЛС")
+        response = self.client.get(reverse("conference:my"))
+        self.assertContains(response, "Маятник Фуко")
+        self.assertContains(response, "Изменить заявку")
 
-    def test_login_by_email_code_shows_submissions(self):
-        from django.core import mail
-
+    def test_login_requires_matching_snils_and_email(self):
         self.submit()
         self.client.post(reverse("conference:my_logout"))
-        self.request_code("PUPIL@EXAMPLE.RU")
-        self.assertEqual([message.to for message in mail.outbox], [["pupil@example.ru"]])
-        code = self.code_from_mail()
-        entry = LoginCode.objects.get()
-        self.assertEqual(len(entry.code_hash), 64)
-        self.assertNotIn(code, entry.code_hash)
+        response = self.login(email="other@example.ru")
+        self.assertContains(response, "Заявки не найдены")
+        self.assertNotContains(response, "Маятник Фуко")
 
-        response = self.client.post(reverse("conference:my_code"), {"code": code})
-        self.assertRedirects(response, reverse("conference:my"))
-        page = self.client.get(reverse("conference:my"))
-        self.assertContains(page, "Маятник Фуко")
-        self.assertFalse(LoginCode.objects.exists())
-
-    def test_unknown_email_does_not_receive_a_code(self):
-        from django.core import mail
-
-        self.request_code("nobody@example.ru")
-        self.assertEqual(len(mail.outbox), 0)
-        response = self.client.post(reverse("conference:my_code"), {"code": "123456"})
-        self.assertContains(response, "недействителен или истёк")
-
-    def test_wrong_code_is_rejected_and_correct_code_still_works(self):
-        self.submit()
-        self.request_code()
-        code = self.code_from_mail()
-        wrong = "000001" if code != "000001" else "000002"
-        response = self.client.post(reverse("conference:my_code"), {"code": wrong})
-        self.assertContains(response, "Неверный код")
-        self.assertNotContains(self.client.get(reverse("conference:my")), "Маятник Фуко")
-        response = self.client.post(reverse("conference:my_code"), {"code": code})
+        response = self.login(snils="11223344595", email="PUPIL@example.ru")
         self.assertRedirects(response, reverse("conference:my"))
         self.assertContains(self.client.get(reverse("conference:my")), "Маятник Фуко")
 
-    def test_expired_code_rejected(self):
-        self.submit()
-        self.request_code()
-        LoginCode.objects.update(expires_at=timezone.now() - timedelta(minutes=1))
-        response = self.client.post(reverse("conference:my_code"), {"code": self.code_from_mail()})
-        self.assertContains(response, "недействителен или истёк")
-        self.assertNotContains(self.client.get(reverse("conference:my")), "Маятник Фуко")
+    def test_too_many_failed_attempts_blocked(self):
+        from django.core.cache import cache
 
-    def test_too_many_wrong_code_attempts_blocked(self):
+        cache.clear()
         self.submit()
-        self.request_code()
-        code = self.code_from_mail()
-        wrong = "000001" if code != "000001" else "000002"
-        for _ in range(5):
-            self.client.post(reverse("conference:my_code"), {"code": wrong})
-        response = self.client.post(reverse("conference:my_code"), {"code": code})
-        self.assertContains(response, "недействителен или истёк")
-        self.assertNotContains(self.client.get(reverse("conference:my")), "Маятник Фуко")
-
-    def test_too_many_code_requests_blocked(self):
-        self.submit()
-        for _ in range(5):
-            self.request_code()
-        response = self.client.post(reverse("conference:my"), {"email": self.EMAIL})
-        self.assertContains(response, "Слишком много запросов кода")
+        self.client.post(reverse("conference:my_logout"))
+        for _ in range(10):
+            self.login(email="wrong@example.ru")
+        response = self.login()
+        self.assertContains(response, "Слишком много попыток")
+        cache.clear()
 
     def test_edit_keeps_files_and_frees_own_place(self):
         self.section.capacity = 1
         self.section.save()
         self.submit()
-        self.login()
         submission = Submission.objects.get()
         url = reverse("conference:my_edit", args=[submission.pk])
         data = self.data(title="Новое название")
@@ -679,7 +642,6 @@ class ParticipantAccessTests(TestCase):
 
     def test_my_page_has_no_status_but_shows_message(self):
         self.submit()
-        self.login()
         Submission.objects.update(participant_message="Добавьте список литературы")
         response = self.client.get(reverse("conference:my"))
         self.assertContains(response, "Добавьте список литературы")
@@ -687,27 +649,9 @@ class ParticipantAccessTests(TestCase):
         for word in ("Принята", "Отклонена", "Допущен"):
             self.assertNotContains(response, word)
 
-    def test_changing_email_requires_new_code_and_does_not_grant_access_to_others(self):
-        self.submit()
-        self.submit(email="other@example.ru", section_slot=f"{self.other.pk}:1", title="Чужая работа")
-        self.login()
-        submission = Submission.objects.get(email="pupil@example.ru")
-        data = self.data(email="other@example.ru")
-        for name in ("file", "application_file", "consent_file", "consent"):
-            data.pop(name)
-        response = self.client.post(reverse("conference:my_edit", args=[submission.pk]), data)
-        self.assertRedirects(response, reverse("conference:my"))
-        submission.refresh_from_db()
-        self.assertEqual(submission.email, "other@example.ru")
-        page = self.client.get(reverse("conference:my"))
-        self.assertContains(page, "Получить код")
-        self.assertNotContains(page, "Чужая работа")
-        self.assertNotContains(page, "Маятник Фуко")
-
     def test_participant_deletes_submission_with_files(self):
         self.submit()
         self.submit(section_slot=f"{self.other.pk}:1", title="Другая работа")
-        self.login()
         submission = Submission.objects.get(section=self.section)
         paths = [Path(f.path) for f in (submission.file, submission.application_file, submission.consent_file)]
         self.assertTrue(all(p.exists() for p in paths))
@@ -722,13 +666,11 @@ class ParticipantAccessTests(TestCase):
 
     def test_deleting_last_submission_logs_out(self):
         self.submit()
-        self.login()
         self.client.post(reverse("conference:my_delete", args=[Submission.objects.get().pk]))
-        self.assertContains(self.client.get(reverse("conference:my")), "Получить код")
+        self.assertContains(self.client.get(reverse("conference:my")), "Найти заявки")
 
     def test_closed_intake_forbids_edit_and_delete(self):
         self.submit()
-        self.login()
         conf = ConferenceSettings.load()
         conf.submissions_open = False
         conf.save()
@@ -745,8 +687,7 @@ class ParticipantAccessTests(TestCase):
         self.submit()
         foreign = Submission.objects.get()
         self.client.post(reverse("conference:my_logout"))
-        self.submit(email="other@example.ru", section_slot=f"{self.other.pk}:1")
-        self.login(email="other@example.ru")
+        self.submit(snils=make_snils(200000001), email="other@example.ru", section_slot=f"{self.other.pk}:1")
         self.assertEqual(self.client.post(reverse("conference:my_delete", args=[foreign.pk])).status_code, 404)
         self.assertTrue(Submission.objects.filter(pk=foreign.pk).exists())
 
@@ -754,8 +695,7 @@ class ParticipantAccessTests(TestCase):
         self.submit()
         foreign = Submission.objects.get()
         self.client.post(reverse("conference:my_logout"))
-        self.submit(email="other@example.ru", section_slot=f"{self.other.pk}:1")
-        self.login(email="other@example.ru")
+        self.submit(snils=make_snils(200000001), email="other@example.ru", section_slot=f"{self.other.pk}:1")
         response = self.client.get(reverse("conference:my_edit", args=[foreign.pk]))
         self.assertEqual(response.status_code, 404)
 
@@ -773,7 +713,7 @@ class SectionsExportTests(TestCase):
         self.section = Section.objects.create(name="Искусство слова и лингвистика. Язык в современном мире", groups=2)
         for i, number in enumerate((1, 2)):
             Submission.objects.create(
-                section=self.section, section_number=number,
+                section=self.section, section_number=number, snils=make_snils(300000000 + i),
                 last_name=f"Участник{i}", first_name="Имя", grade=9, email="p@example.ru",
                 school="Гимназия № 87", district="Ленинский", title=f"Работа {i}",
                 supervisor_last_name="Петрова", supervisor_first_name="Анна", supervisor_position="учитель",
@@ -795,7 +735,7 @@ class SectionsExportTests(TestCase):
         first = wb[wb.sheetnames[1]]
         names = [row[2] for row in first.iter_rows(min_row=4, values_only=True)]
         self.assertEqual(names, ["Участник0 Имя"])
-        self.assertNotContains(self.client.get(reverse("conference:office")), "СНИЛС")
+        self.assertNotIn("300-000-000", str(list(first.values)))  # СНИЛС не выгружается
         self.assertEqual(wb["Сводка"]["C2"].value, 1)
 
     def test_export_requires_staff(self):
@@ -854,7 +794,7 @@ class OfficeTests(TestCase):
         self.other = Section.objects.create(name="Краеведение")
         for i, (section, number) in enumerate(((self.section, 1), (self.section, 1), (self.section, 2))):
             s = Submission(
-                section=section, section_number=number,
+                section=section, section_number=number, snils=make_snils(400000000 + i),
                 last_name=f"Фамилия{i}", first_name="Имя", grade=9, email=f"p{i}@example.ru",
                 school="Гимназия № 87", district="Ленинский", title=f"Работа номер {i}",
                 supervisor_last_name="Петрова", supervisor_first_name="Анна", supervisor_position="учитель",
@@ -993,14 +933,14 @@ class OfficeTests(TestCase):
         pdf = self.client.get(reverse("conference:office_winners_pdf"))
         self.assertTrue(pdf.getvalue().startswith(b"%PDF"))
 
-    def test_places_export_has_only_places_and_no_snils_column(self):
+    def test_places_export_has_works_with_snils_and_only_places(self):
         from docx import Document
         from openpyxl import load_workbook
 
         Submission.objects.filter(last_name="Фамилия0").update(admission="admitted", award="social")  # номинация — не берём
         Submission.objects.filter(last_name="Фамилия1").update(
             admission="admitted", award="place2", coauthor_last_name="Соавторова", coauthor_first_name="Ира",
-            coauthor_grade=9,
+            coauthor_grade=9, coauthor_snils="112-233-445 95",
         )
         Submission.objects.filter(last_name="Фамилия2").update(admission="admitted", award="place1")
         self.client.force_login(self.organizer)
@@ -1008,13 +948,13 @@ class OfficeTests(TestCase):
 
         response = self.client.get(reverse("conference:office_places_excel"))
         rows = list(load_workbook(BytesIO(response.getvalue())).active.values)
-        self.assertEqual(rows[2], ("№", "ФИО", "Название работы", "Секция", "ОУ", "Статус"))
+        self.assertEqual(rows[2], ("№", "ФИО", "Название работы", "Секция", "ОУ", "Статус", "СНИЛС"))
         data = rows[3:]
         self.assertEqual(len(data), 2)  # две работы с местом, номинация не берётся
         self.assertEqual([(r[1].split(",")[0], r[5]) for r in data], [("Фамилия1 Имя", "2 место"), ("Фамилия2 Имя", "1 место")])
         self.assertTrue(data[0][1].endswith("Соавторова Ира"))
-        self.assertNotIn("СНИЛС", " ".join(str(cell) for row in rows for cell in row if cell))
-        self.assertEqual(len(data[0]), 6)
+        self.assertTrue(data[0][6].endswith("\n112-233-445 95"))  # СНИЛС соавтора под СНИЛС автора
+        self.assertTrue(all(r[6] for r in data))
 
         self.assertEqual(len(Document(BytesIO(self.client.get(reverse("conference:office_places_word")).getvalue())).tables[0].rows), 1 + 2)
         self.assertTrue(self.client.get(reverse("conference:office_places_pdf")).getvalue().startswith(b"%PDF"))
@@ -1328,8 +1268,7 @@ class OfficeTests(TestCase):
         self.assertEqual(FaqItem.objects.count(), 7)  # исправленные вопросы из миграции
         home = self.client.get(reverse("conference:home"))
         self.assertContains(home, "Можно ли исправить или удалить заявку?")
-        self.assertNotContains(home, "СНИЛС")
-        self.assertContains(home, "фамилию, имя и класс соавтора")
+        self.assertContains(home, "СНИЛС соавтора")
 
         self.client.force_login(self.organizer)
         self.assertContains(self.client.get(reverse("conference:office_site", args=["faq"])), "Как понять, что работа дошла?")
@@ -1346,18 +1285,19 @@ class OfficeTests(TestCase):
                          {"question": item.question, "answer": item.answer, "order": "1"})  # снята галочка
         self.assertNotContains(self.client.get(reverse("conference:home")), "Где пройдёт конференция?")
 
-    def test_office_search_by_name_email_and_number(self):
+    def test_office_search_by_snils_surname_and_number(self):
         self.client.force_login(self.organizer)
         target = Submission.objects.get(last_name="Фамилия1")
+        digits = target.snils.replace("-", "").replace(" ", "")
         url = reverse("conference:office_search")
         self.assertContains(self.client.get(reverse("conference:office")), url)
-        for query in ("фамилия1", "p1@example.ru", "p1@", str(target.pk)):
+        for query in (target.snils, digits, "фамилия1", str(target.pk)):
             response = self.client.get(url, {"q": query})
             self.assertEqual(list(response.context["results"]), [target], query)
-        # Имя соавтора тоже находит его работу.
+        # СНИЛС соавтора находит его работу.
         Submission.objects.filter(pk=target.pk).update(coauthor_last_name="Соавтор", coauthor_first_name="Ира",
-                                                        coauthor_grade=9)
-        self.assertEqual(list(self.client.get(url, {"q": "Соавтор"}).context["results"]), [target])
+                                                        coauthor_grade=9, coauthor_snils="112-233-445 95")
+        self.assertEqual(list(self.client.get(url, {"q": "11223344595"}).context["results"]), [target])
         self.assertContains(self.client.get(url, {"q": "Нетакого"}), "Ничего не найдено")
 
     def test_office_move_and_edit_submission(self):
@@ -1386,14 +1326,14 @@ class OfficeTests(TestCase):
 
         data = {name: value for name, value in page.context["form"].initial.items()
                 if value is not None and name not in ("file", "application_file", "consent_file")}
-        data.update(last_name="Иванова", school="Лицей № 1")
+        data.update(last_name="Иванова", snils="112-233-445 95", school="Лицей № 1")
         response = self.client.post(url, {**data, "file": SimpleUploadedFile("новая.docx", b"new")})
         self.assertRedirects(response, url)
         submission.refresh_from_db()
         self.assertEqual((submission.last_name, submission.school, submission.original_filename), ("Иванова", "Лицей № 1", "новая.docx"))
 
-        response = self.client.post(url, {**data, "email": "не почта"})
-        self.assertContains(response, "Проверьте поля")
+        response = self.client.post(url, {**data, "snils": "112-233-445 96"})
+        self.assertContains(response, "опечатка")  # та же проверка СНИЛС, что в анкете
 
     def test_office_submission_edit_requires_change_permission(self):
         viewer = User.objects.create_user("viewer", password="Pass-1234!", is_staff=True)
@@ -1470,7 +1410,7 @@ class OfficeTests(TestCase):
         Submission.objects.filter(last_name="Фамилия0").update(admission="admitted")
         Submission.objects.filter(last_name="Фамилия1").update(admission="not_admitted")
         Submission.objects.create(
-            section=other, admission="admitted", last_name="Яблоков", first_name="Пётр",
+            section=other, admission="admitted", snils=make_snils(400000001), last_name="Яблоков", first_name="Пётр",
             grade=10, email="y@example.ru", school="Школа", district="Р", title="Работа Я",
             supervisor_last_name="Иванова", supervisor_first_name="Мария", supervisor_position="учитель",
             supervisor_phone="+79001234567", file="x.docx",
@@ -1515,13 +1455,10 @@ class OfficeTests(TestCase):
         self.assertTrue(all(len(r) == 3 for r in rows[3:]))
         self.assertNotIn("Фамилия2 Имя", [r[1] for r in rows[3:]])  # вторая секция не отмечена
 
-        with_email = self.client.get(url, {**base, "field": ["name", "email"], "format": "excel"})
-        rows = list(load_workbook(BytesIO(b"".join(with_email.streaming_content))).active.values)
-        self.assertEqual(rows[0], ("ФИО", "Почта участника"))
+        with_snils = self.client.get(url, {**base, "field": ["name", "snils"], "format": "excel"})
+        rows = list(load_workbook(BytesIO(b"".join(with_snils.streaming_content))).active.values)
+        self.assertEqual(rows[0], ("ФИО", "СНИЛС"))
         self.assertTrue(all(r[1] for r in rows[1:]))
-        # Старое поле «СНИЛС» из сохранённой ссылки игнорируется.
-        legacy = self.client.get(url, {**base, "field": ["snils"], "format": "excel"})
-        self.assertEqual(legacy.status_code, 302)
 
         word = self.client.get(url, {**base, "format": "word"})
         self.assertGreater(len(Document(BytesIO(word.getvalue())).tables[0].rows), 1)
@@ -1676,7 +1613,7 @@ class TestSubmissionsCommandTests(TestCase):
 
         section = Section.objects.create(name="Здоровое поколение", groups=2)
         real = Submission.objects.create(
-            section=section, last_name="Настоящая", first_name="Анна", grade=9,
+            section=section, snils=make_snils(500000001), last_name="Настоящая", first_name="Анна", grade=9,
             email="real@example.ru", school="Школа", district="Район", title="Т",
             supervisor_last_name="П", supervisor_first_name="А", supervisor_position="учитель",
             supervisor_phone="+79001234567", file="x.docx",

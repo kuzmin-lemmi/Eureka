@@ -44,12 +44,13 @@
   {% if submissions %}
     <div class="table-wrap">
       <table class="people people--section">
-        <thead><tr><th>№</th><th>Участник</th><th>Класс</th><th>Школа</th><th>Работа</th><th>Руководитель</th><th class="people__actions-head">Решение</th></tr></thead>
+        <thead><tr><th>№</th><th>Участник</th><th>СНИЛС</th><th>Класс</th><th>Школа</th><th>Работа</th><th>Руководитель</th><th class="people__actions-head">Решение</th></tr></thead>
         <tbody>
           {% for s in submissions %}
             <tr id="s{{ s.pk }}" class="people__row--{{ s.admission|default:'pending' }}">
               <td>{{ forloop.counter }}</td>
               <td><b>{{ s.full_name }}</b>{% if s.coauthor %}<small>соавтор: {{ s.coauthor_last_name }} {{ s.coauthor_first_name }}</small>{% endif %}<small>{{ s.number }}{% if perms.conference.change_submission %} · <a href="{% url 'conference:office_submission' s.pk %}">изменить / перенести</a>{% endif %}</small></td>
+              <td class="people__snils">{{ s.snils|default:"—" }}{% if s.coauthor_snils %}<small>{{ s.coauthor_snils }}</small>{% endif %}</td>
               <td>{{ s.grade }}{% if s.coauthor_grade %}<small>{{ s.coauthor_grade }}</small>{% endif %}</td>
               <td>{{ s.school }}<small>{{ s.district }}</small></td>
               <td>{{ s.title }}</td>

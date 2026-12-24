@@ -10,7 +10,6 @@ urlpatterns = [
     path("thanks/", views.thanks, name="thanks"),
     path("privacy/", views.privacy, name="privacy"),
     path("my/", views.my, name="my"),
-    path("my/code/", views.my_code, name="my_code"),
     path("my/logout/", views.my_logout, name="my_logout"),
     path("my/<int:pk>/edit/", views.my_edit, name="my_edit"),
     path("my/<int:pk>/delete/", views.my_delete, name="my_delete"),

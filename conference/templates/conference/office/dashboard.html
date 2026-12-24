@@ -54,7 +54,7 @@
         {% elif stage.slug == "winners" %}
           <p class="stage__text"><b>Отмечено работ: {{ awarded }}</b></p>
         {% elif stage.slug == "places" %}
-          <p class="stage__text"><b>Работ с местом: {{ places }}</b>. В файле персональные данные детей — не пересылайте его открыто.</p>
+          <p class="stage__text"><b>Работ с местом: {{ places }}</b>. В файле СНИЛС детей — не пересылайте его открыто.</p>
         {% endif %}
         <div class="stage__btns">
           {% for link in stage.links %}<a class="btn btn--sm {{ link.css }}" href="{{ link.url }}">{{ link.icon }} {{ link.label }}</a>{% endfor %}

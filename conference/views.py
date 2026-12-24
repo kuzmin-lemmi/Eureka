@@ -1,13 +1,9 @@
-import hmac
-import secrets
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from django.conf import settings
 from django.contrib import messages
 from django.contrib.admin.views.decorators import staff_member_required
 from django.contrib.auth.decorators import permission_required
-from django.core.mail import send_mail
 from django.core.paginator import Paginator
 from django.core.cache import cache
 from django.db import IntegrityError
@@ -15,26 +11,22 @@ from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
-from django.utils.crypto import salted_hmac
 from django.views.decorators.http import require_http_methods
 
-from .forms import REPEAT_FIELDS, EmailLoginForm, LoginCodeForm, SectionFull, SubmissionForm, duplicate_message
-from .models import ConferenceSettings, Document, FaqItem, LoginCode, NewsAttachment, NewsPost, Section, Submission
+from .forms import REPEAT_FIELDS, LookupForm, SectionFull, SubmissionForm, duplicate_message
+from .models import ConferenceSettings, Document, FaqItem, NewsAttachment, NewsPost, Section, Submission
 
 THANKS_SESSION_KEY = "conference_thanks"
 FRESH_NEWS_DAYS = 7
 HOME_NEWS = 3  # на главной — последние новости, остальные на /news/
 NEWS_PER_PAGE = 10
 REPEAT_SESSION_KEY = "conference_repeat"
-# «Мои заявки»: после входа по почте и одноразовому коду доступ хранится в сессии ограниченное время.
+# «Мои заявки»: после входа по СНИЛС и почте доступ хранится в сессии ограниченное время.
 MY_SESSION_KEY = "conference_my"
-MY_PENDING_EMAIL_KEY = "conference_my_pending_email"
 MY_SESSION_TTL = timedelta(hours=2)
-LOGIN_CODE_TTL = timedelta(minutes=10)
-LOGIN_CODE_MAX_ATTEMPTS = 5
-# Не больше LOGIN_CODE_REQUEST_LIMIT писем с кодом за LOGIN_CODE_REQUEST_WINDOW секунд.
-LOGIN_CODE_REQUEST_LIMIT = 5
-LOGIN_CODE_REQUEST_WINDOW = 15 * 60
+# Не больше LOOKUP_LIMIT неудачных попыток входа за LOOKUP_WINDOW секунд — с одного адреса и на один СНИЛС.
+LOOKUP_LIMIT = 10
+LOOKUP_WINDOW = 15 * 60
 
 # kind в URL → (поле файла, поле исходного имени, подпись в имени скачанного файла)
 SUBMISSION_FILES = {
@@ -122,8 +114,7 @@ def submit(request):
             "email": submission.email,
         }
         request.session[REPEAT_SESSION_KEY] = {name: form.cleaned_data[name] for name in REPEAT_FIELDS}
-        # Почту заранее подставим в форму входа, но доступ к заявкам даёт только код из письма.
-        request.session[MY_PENDING_EMAIL_KEY] = submission.email.lower()
+        _remember_participant(request, submission.snils, submission.email)
         return redirect("conference:thanks")
     return render(request, "conference/submit.html", {"form": form, "repeat": bool(initial)})
 
@@ -218,60 +209,36 @@ def download_document(request, pk):
     return FileResponse(document.file.open("rb"), as_attachment=True, filename=filename)
 
 
-# --- «Мои заявки»: просмотр и редактирование своих заявок по почте и одноразовому коду ---
+# --- «Мои заявки»: просмотр и редактирование своих заявок по СНИЛС и почте ---
 
 
-def _login_code_hash(email, code):
-    return salted_hmac("conference.login-code", f"{email.lower()}:{code}", algorithm="sha256").hexdigest()
-
-
-def _remember_participant(request, email):
-    request.session[MY_SESSION_KEY] = {"email": email.lower(), "at": timezone.now().isoformat()}
+def _remember_participant(request, snils, email):
+    request.session[MY_SESSION_KEY] = {"snils": snils, "email": email.lower(), "at": timezone.now().isoformat()}
 
 
 def _participant(request):
-    """Почта вошедшего участника или None, если вход не выполнен или устарел."""
+    """(СНИЛС, почта) вошедшего участника или None, если вход не выполнен или устарел."""
     data = request.session.get(MY_SESSION_KEY)
-    if not isinstance(data, dict):
+    if not data:
         return None
     try:
         at = datetime.fromisoformat(data["at"])
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, ValueError):
         return None
     if timezone.now() - at > MY_SESSION_TTL:
         request.session.pop(MY_SESSION_KEY, None)
         return None
-    email = data.get("email")
-    return email.lower() if isinstance(email, str) and email else None
+    return data["snils"], data["email"]
 
 
-def _my_submissions(email):
-    return Submission.objects.filter(email__iexact=email).select_related("section")
+def _my_submissions(participant):
+    snils, email = participant
+    return Submission.objects.filter(snils=snils, email__iexact=email).select_related("section")
 
 
-def _login_code_request_keys(request, email):
+def _lookup_keys(request, snils):
     ip = request.META.get("REMOTE_ADDR", "unknown")
-    return [f"my-code:ip:{ip}", f"my-code:email:{email}"]
-
-
-def _send_login_code(email):
-    code = f"{secrets.randbelow(1_000_000):06d}"
-    LoginCode.objects.filter(email__iexact=email).delete()
-    LoginCode.objects.create(
-        email=email, code_hash=_login_code_hash(email, code),
-        expires_at=timezone.now() + LOGIN_CODE_TTL,
-    )
-    minutes = int(LOGIN_CODE_TTL.total_seconds() // 60)
-    try:
-        send_mail(
-            "Код для входа в «Мои заявки»",
-            f"Здравствуйте!\n\nКод для входа в раздел «Мои заявки»: {code}\n\n"
-            f"Код действует {minutes} минут. Если вы его не запрашивали, просто проигнорируйте письмо.\n",
-            None, [email], fail_silently=False,
-        )
-    except Exception:
-        LoginCode.objects.filter(email__iexact=email).delete()
-        raise
+    return [f"my-lookup:ip:{ip}", f"my-lookup:snils:{snils}"]
 
 
 @require_http_methods(["GET", "POST"])
@@ -280,65 +247,29 @@ def my(request):
     if participant and request.method == "GET":
         return render(request, "conference/my.html", {"submissions": _my_submissions(participant)})
 
-    initial = {"email": request.session.get(MY_PENDING_EMAIL_KEY, "")} if request.method == "GET" else None
-    form = EmailLoginForm(request.POST or None, initial=initial)
+    form = LookupForm(request.POST or None)
     if request.method == "POST" and form.is_valid():
-        email = form.cleaned_data["email"]
-        keys = _login_code_request_keys(request, email)
-        if any(cache.get(key, 0) >= LOGIN_CODE_REQUEST_LIMIT for key in keys):
-            form.add_error(None, "Слишком много запросов кода. Подождите 15 минут и попробуйте снова.")
-        elif not settings.MAIL_CONFIGURED:
-            form.add_error(None, "Отправка писем на сайте ещё не настроена. Напишите оргкомитету.")
-        else:
-            for key in keys:
-                cache.add(key, 0, LOGIN_CODE_REQUEST_WINDOW)
-                cache.incr(key)
-            if _my_submissions(email).exists():
-                try:
-                    _send_login_code(email)
-                except Exception:
-                    form.add_error(None, "Не удалось отправить письмо с кодом. Попробуйте ещё раз чуть позже.")
-                else:
-                    request.session[MY_PENDING_EMAIL_KEY] = email
-                    return redirect("conference:my_code")
-            else:
-                # Ответ одинаковый для существующей и несуществующей почты, чтобы не раскрывать адреса.
-                request.session[MY_PENDING_EMAIL_KEY] = email
-                return redirect("conference:my_code")
-    return render(request, "conference/my.html", {"form": form})
-
-
-@require_http_methods(["GET", "POST"])
-def my_code(request):
-    email = request.session.get(MY_PENDING_EMAIL_KEY)
-    if not email:
-        return redirect("conference:my")
-    form = LoginCodeForm(request.POST or None)
-    if request.method == "POST" and form.is_valid():
-        now = timezone.now()
-        entry = LoginCode.objects.filter(email__iexact=email).order_by("-created_at").first()
-        if not entry or entry.expires_at <= now or entry.attempts >= LOGIN_CODE_MAX_ATTEMPTS:
-            form.add_error(None, "Код недействителен или истёк. Запросите новый код.")
-        elif hmac.compare_digest(entry.code_hash, _login_code_hash(email, form.cleaned_data["code"])):
-            entry.delete()
-            request.session.pop(MY_PENDING_EMAIL_KEY, None)
-            request.session.cycle_key()
-            _remember_participant(request, email)
+        snils, email = form.cleaned_data["snils"], form.cleaned_data["email"].lower()
+        keys = _lookup_keys(request, snils)
+        if any(cache.get(key, 0) >= LOOKUP_LIMIT for key in keys):
+            form.add_error(None, "Слишком много попыток. Подождите 15 минут и попробуйте снова.")
+        elif _my_submissions((snils, email)).exists():
+            _remember_participant(request, snils, email)
             return redirect("conference:my")
         else:
-            entry.attempts += 1
-            entry.save(update_fields=["attempts"])
-            if entry.attempts >= LOGIN_CODE_MAX_ATTEMPTS:
-                form.add_error(None, "Слишком много неверных попыток. Запросите новый код.")
-            else:
-                form.add_error(None, "Неверный код. Проверьте письмо.")
-    return render(request, "conference/my_code.html", {"form": form, "email": email})
+            for key in keys:
+                cache.add(key, 0, LOOKUP_WINDOW)
+                cache.incr(key)
+            form.add_error(
+                None,
+                "Заявки не найдены. Проверьте СНИЛС и почту: почта должна совпадать с почтой участника из анкеты.",
+            )
+    return render(request, "conference/my.html", {"form": form})
 
 
 @require_http_methods(["POST"])
 def my_logout(request):
     request.session.pop(MY_SESSION_KEY, None)
-    request.session.pop(MY_PENDING_EMAIL_KEY, None)
     return redirect("conference:my")
 
 
@@ -363,18 +294,9 @@ def my_edit(request, pk):
             if form.is_valid() or "section_slot" not in form.errors:
                 form.add_error("section_slot", "Пока вы редактировали заявку, эту секцию заняли. Выберите другую.")
         else:
-            new_email = form.instance.email.lower()
-            if new_email != participant:
-                # Смена почты не должна открывать заявки другого человека с этой почтой.
-                request.session.pop(MY_SESSION_KEY, None)
-                request.session[MY_PENDING_EMAIL_KEY] = new_email
-                messages.success(
-                    request,
-                    f"Изменения в заявке {form.instance.number} сохранены. Почта изменена — войдите снова с новым адресом.",
-                )
-            else:
-                _remember_participant(request, new_email)
-                messages.success(request, f"Изменения в заявке {form.instance.number} сохранены.")
+            # СНИЛС или почту могли поменять — входим заново с новыми данными.
+            _remember_participant(request, form.instance.snils, form.instance.email)
+            messages.success(request, f"Изменения в заявке {form.instance.number} сохранены.")
             return redirect("conference:my")
     return render(request, "conference/submit.html", {"form": form, "editing": submission})
 

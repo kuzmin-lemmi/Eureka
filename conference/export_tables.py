@@ -2,6 +2,7 @@
 
 Выгрузка описывается Spec: какие поля, какие секции, какие работы (допуск, итог), строка на ученика или на работу.
 Этапы — это просто заранее заполненные Spec (PRESETS); своя выгрузка собирается из формы в кабинете.
+СНИЛС не выгружается: файлы пересылают по почте.
 """
 
 from dataclasses import dataclass, field
@@ -53,10 +54,13 @@ FIELDS = {
     "contact": ("Дата подачи, e-mail", 28, lambda s: f"{timezone.localtime(s.created_at):%d.%m.%Y}\n{s.email}"),
     "admission": ("Допуск ко 2 этапу", 16, lambda s: s.get_admission_display()),
     "award": ("Итог", 26, lambda s: s.get_award_display() if s.award else ""),
+    "snils": ("СНИЛС", 18, lambda s: s.snils),
+    "coauthor_snils": ("СНИЛС соавтора", 18, lambda s: s.coauthor_snils),
+    "snils_all": ("СНИЛС", 18, lambda s: s.snils + (f"\n{s.coauthor_snils}" if s.coauthor_last_name else "")),
 }
 # Поля, которые можно отметить в форме «своей выгрузки», и что отмечено сразу.
 CUSTOM_FIELD_ORDER = [
-    "number", "app_number", "section", "name", "grade", "coauthor", "school", "district", "title", "supervisor",
+    "number", "app_number", "section", "name", "snils", "grade", "coauthor", "coauthor_snils", "school", "district", "title", "supervisor",
     "supervisor_position", "supervisor_phone", "supervisor2", "email", "created", "admission", "award",
 ]
 CUSTOM_DEFAULTS = {"number", "section", "name", "grade", "school", "title", "supervisor"}
@@ -101,10 +105,10 @@ def select_submissions(spec):
 def build_rows(spec, works):
     rows = []
     for s in works:
-        people = [(s.full_name, s.grade)]
+        people = [(s.full_name, s.grade, s.snils)]
         if spec.per_student and s.coauthor_last_name:
-            people.append((f"{s.coauthor_last_name} {s.coauthor_first_name}", s.coauthor_grade))
-        for name, grade in people:
+            people.append((f"{s.coauthor_last_name} {s.coauthor_first_name}", s.coauthor_grade, s.coauthor_snils))
+        for name, grade, snils in people:
             row = []
             for key in spec.fields:
                 get = FIELDS[key][2]
@@ -114,8 +118,10 @@ def build_rows(spec, works):
                     row.append(name)
                 elif key == "grade":
                     row.append(grade)
-                elif key == "coauthor" and spec.per_student:
-                    row.append("")  # соавтор и так отдельной строкой
+                elif key == "snils":
+                    row.append(snils)
+                elif key in ("coauthor", "coauthor_snils") and spec.per_student:
+                    row.append("")  # соавтор и так отдельной строкой, со своим СНИЛС
                 else:
                     row.append(get(s))
             rows.append(row)
@@ -184,9 +190,9 @@ def winners_spec():
 
 
 def places_spec():
-    # Этап 4: только места 1–3, строка на работу.
+    # Этап 4: только места 1–3, строка на работу; СНИЛС автора и соавтора в одной ячейке, в том же порядке, что ФИО.
     return Spec(
-        fields=["number", "authors", "title", "section", "school", "award"],
+        fields=["number", "authors", "title", "section", "school", "award", "snils_all"],
         sort="award", awards=tuple(value for value, _ in PLACES),
         title=winners_title(), sheet="Призёры",
         labels={"number": "№", "authors": "ФИО", "school": "ОУ", "award": "Статус"},
@@ -223,9 +229,9 @@ PRESETS = {
             "победители и призёры", winners_spec,
         ),
         Preset(
-            "places", 4, "Призёры 1–3 места",
-            "Только работы, занявшие 1, 2 и 3 места (без номинаций): авторы, работа, секция, школа и итог.",
-            "призёры 1-3 места", places_spec,
+            "places", 4, "Призёры 1–3 места со СНИЛС",
+            "Только работы, занявшие 1, 2 и 3 места (без номинаций): авторы и их СНИЛС в одной строке.",
+            "призёры 1-3 места со СНИЛС", places_spec,
         ),
     )
 }

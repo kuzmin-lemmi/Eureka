@@ -5,7 +5,6 @@ from pathlib import Path
 from django.core.exceptions import ValidationError
 from django.core.validators import FileExtensionValidator, MaxValueValidator, MinValueValidator
 from django.db import models, transaction
-from django.db.models.functions import Lower
 from django.db.models.signals import post_delete
 from django.dispatch import receiver
 from django.utils import timezone
@@ -267,6 +266,8 @@ class Submission(models.Model):
     last_name = models.CharField("фамилия", max_length=100)
     first_name = models.CharField("имя", max_length=100)
     grade = models.PositiveSmallIntegerField("класс", validators=GRADE_VALIDATORS)
+    snils = models.CharField("СНИЛС", max_length=14, blank=True, help_text="Формат: 123-456-789 01")
+
     # Работа
     title = models.CharField("название научно-исследовательской работы", max_length=500)
     section = models.ForeignKey(
@@ -289,6 +290,7 @@ class Submission(models.Model):
     # Соавтор (необязательно)
     coauthor_first_name = models.CharField("имя соавтора", max_length=100, blank=True)
     coauthor_last_name = models.CharField("фамилия соавтора", max_length=100, blank=True)
+    coauthor_snils = models.CharField("СНИЛС соавтора", max_length=14, blank=True)
     coauthor_grade = models.PositiveSmallIntegerField(
         "класс соавтора", null=True, blank=True, validators=GRADE_VALIDATORS
     )
@@ -332,12 +334,12 @@ class Submission(models.Model):
         verbose_name_plural = "заявки"
         ordering = ["-created_at"]
         constraints = [
-            # Один человек (по почте, ФИО и классу основного автора) — одна заявка в направлении.
+            # Один человек (по СНИЛС основного автора) — одна заявка в направлении.
             # Недопущенные не считаются: так прошли миграцию старые отклонённые заявки.
             models.UniqueConstraint(
-                Lower("email"), Lower("last_name"), Lower("first_name"), "grade", "section",
-                condition=~models.Q(admission="not_admitted"),
-                name="one_active_submission_per_person_and_section",
+                fields=["snils", "section"],
+                condition=~models.Q(admission="not_admitted") & ~models.Q(snils=""),
+                name="one_active_submission_per_snils_and_section",
                 violation_error_message="Заявка этого участника в это направление уже есть.",
             )
         ]
@@ -618,24 +620,6 @@ def delete_document_file(sender, instance, **kwargs):
 def delete_submission_files(sender, instance, **kwargs):
     """Файлы удалённой заявки (участником, в админке или командой) убираем с диска после записи в базу."""
     transaction.on_commit(instance.delete_files)
-
-
-class LoginCode(models.Model):
-    """Одноразовый код для входа в «Мои заявки» по почте участника."""
-
-    email = models.EmailField("почта", db_index=True)
-    code_hash = models.CharField("хеш кода", max_length=64)
-    created_at = models.DateTimeField("создан", auto_now_add=True)
-    expires_at = models.DateTimeField("действует до")
-    attempts = models.PositiveSmallIntegerField("неудачных попыток", default=0)
-
-    class Meta:
-        verbose_name = "код для входа в «Мои заявки»"
-        verbose_name_plural = "коды для входа в «Мои заявки»"
-        ordering = ["-created_at"]
-
-    def __str__(self):
-        return f"Код для {self.email}"
 
 
 class ActionLog(models.Model):
